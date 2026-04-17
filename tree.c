@@ -15,6 +15,10 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include "index.h"
+
+// Forward decl
+int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out);
 
 // ─── Mode Constants ─────────────────────────────────────────────────────────
 
@@ -129,9 +133,82 @@ int tree_serialize(const Tree *tree, void **data_out, size_t *len_out) {
 //   - object_write    : save that binary buffer to the store as OBJ_TREE
 //
 // Returns 0 on success, -1 on error.
+static int build_tree_level(IndexEntry *entries, int count, int prefix_len, ObjectID *id_out) {
+    Tree t;
+    t.count = 0;
+
+    int i = 0;
+    while (i < count) {
+        const char *path = entries[i].path + prefix_len;
+        const char *slash = strchr(path, '/');
+
+        if (slash) {
+            // It's a directory
+            size_t dir_len = slash - path;
+            char dir_name[256];
+            strncpy(dir_name, path, dir_len);
+            dir_name[dir_len] = '\0';
+
+            // Find all entries that start with this dir_name + "/"
+            int j = i;
+            while (j < count && 
+                   strncmp(entries[j].path + prefix_len, path, dir_len + 1) == 0) {
+                j++;
+            }
+
+            // Recursively build the tree for this directory
+            ObjectID sub_id;
+            if (build_tree_level(entries + i, j - i, prefix_len + dir_len + 1, &sub_id) != 0) return -1;
+
+            if (t.count < MAX_TREE_ENTRIES) {
+                TreeEntry *e = &t.entries[t.count++];
+                e->mode = MODE_DIR;
+                strncpy(e->name, dir_name, sizeof(e->name) - 1);
+                e->name[sizeof(e->name) - 1] = '\0';
+                e->hash = sub_id;
+            }
+
+            i = j;
+        } else {
+            // It's a file
+            if (t.count < MAX_TREE_ENTRIES) {
+                TreeEntry *e = &t.entries[t.count++];
+                e->mode = entries[i].mode;
+                strncpy(e->name, path, sizeof(e->name) - 1);
+                e->name[sizeof(e->name) - 1] = '\0';
+                e->hash = entries[i].hash;
+            }
+            i++;
+        }
+    }
+
+    void *data;
+    size_t len;
+    if (tree_serialize(&t, &data, &len) != 0) return -1;
+
+    if (object_write(OBJ_TREE, data, len, id_out) != 0) {
+        free(data);
+        return -1;
+    }
+    free(data);
+
+    return 0;
+}
+
 int tree_from_index(ObjectID *id_out) {
-    // TODO: Implement recursive tree building
-    // (See Lab Appendix for logical steps)
-    (void)id_out;
-    return -1;
+    Index idx;
+    if (index_load(&idx) != 0) return -1;
+    
+    if (idx.count == 0) {
+        Tree t;
+        t.count = 0;
+        void *data;
+        size_t len;
+        if (tree_serialize(&t, &data, &len) != 0) return -1;
+        int res = object_write(OBJ_TREE, data, len, id_out);
+        free(data);
+        return res;
+    }
+    
+    return build_tree_level(idx.entries, idx.count, 0, id_out);
 }
